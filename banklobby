@@ -1,0 +1,95 @@
+import csv
+import re
+import time
+from collections import Counter
+import requests
+
+API_KEY = "b5170c5f286ecfc7929fb910a0742c26bcd3d073"
+HEADERS = {"Authorization": f"Token {API_KEY}"}
+BASE_URL = "https://" + "lda.gov" + "/api/v1/filings/"
+
+BILL_REGEX = re.compile(
+    r"\b(H\.?\s?R\.?|S\.?|H\.?\s?J\.?\s?Res\.?|S\.?\s?J\.?\s?Res\.?)\s?(\d+)\b",
+    re.IGNORECASE,
+)
+
+def fetch_all_filings(year, issue_code):
+    params = {
+        "filing_year": year,
+        "filing_general_issue_code": issue_code,
+        "page_size": 25,
+    }
+    url = BASE_URL
+    records = []
+    page_num = 1
+
+    while url:
+        resp = requests.get(url, params=params, headers=HEADERS, timeout=30)
+        if resp.status_code == 429:
+            wait = int(resp.headers.get("Retry-After", 60))
+            print(f"Rate limited on page {page_num}. Pausing {wait} seconds...")
+            time.sleep(wait)
+            continue
+        resp.raise_for_status()
+        data = resp.json()
+
+        for filing in data.get("results", []):
+            if filing.get("filing_type") == "RR":
+                continue
+
+            client = (filing.get("client") or {}).get("name", "")
+            client_desc = (filing.get("client") or {}).get("general_description", "")
+
+            for activity in filing.get("lobbying_activities", []):
+                if activity.get("general_issue_code") == issue_code:
+                    records.append({
+                        "year": year,
+                        "period": filing.get("filing_period"),
+                        "filing_type": filing.get("filing_type"),
+                        "client": client,
+                        "client_description": client_desc,
+                        "registrant": (filing.get("registrant") or {}).get("name", ""),
+                        "amount": filing.get("expenses") or filing.get("income") or 0,
+                        "issue_code": issue_code,
+                        "description": activity.get("description", "").replace("\n", " "),
+                    })
+
+        if page_num % 20 == 0:
+            print(f"  ...downloaded {len(records)} rows so far ({year} {issue_code})")
+
+        url = data.get("next")
+        params = None
+        page_num += 1
+        time.sleep(0.2)
+
+    return records
+
+def analyze_records(records, label):
+    bill_counts = Counter()
+    for row in records:
+        matches = BILL_REGEX.findall(row["description"])
+        unique_bills = {
+            f"{re.sub(r'[^A-Za-z]', '', prefix).upper()} {num}"
+            for prefix, num in matches
+        }
+        bill_counts.update(unique_bills)
+
+    print(f"\n--- Top 20 Cited Bills ({label}) ---")
+    for bill, count in bill_counts.most_common(20):
+        print(f"{bill:<15} : {count} filings")
+
+all_rows = []
+for yr in [2025, 2026]:
+    yr_rows = []
+    for code in ["BAN", "FIN"]:
+        print(f"Downloading ALL {yr} filings for {code}...")
+        yr_rows.extend(fetch_all_filings(yr, code))
+    analyze_records(yr_rows, f"All {yr} BAN & FIN Filings")
+    all_rows.extend(yr_rows)
+
+with open("all_banking_finance_lda_2025_2026.csv", "w", newline="", encoding="utf-8") as f:
+    writer = csv.DictWriter(f, fieldnames=all_rows[0].keys())
+    writer.writeheader()
+    writer.writerows(all_rows)
+
+print(f"\nDone! Saved {len(all_rows)} total rows to all_banking_finance_lda_2025_2026.csv")
